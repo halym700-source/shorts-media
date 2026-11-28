@@ -505,15 +505,15 @@ def pick_background(bg_dir, D, mode, state, rng, explicit=None, bg_urls=None, tm
         raise RuntimeError(f"Arka plan videosu yok: {bg_dir}")
     infos = {str(f): probe(f) for f in files}
     cur = state.setdefault("cursor", {})
-    pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)][0] + 0.01]
-if not pool:
-    for f in files:
-        cur[str(f)] = 0.0
-    pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)][0] + 0.01]
-f = rng.choice(pool) if mode == "random_file" else pool[0]
-start = cur.get(str(f), 0.0)
-cur[str(f)] = start + D
-return f, start, infos[str(f)][1], infos[str(f)][0]
+        pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)][0] + 0.01]
+    if not pool:
+        for f in files:
+            cur[str(f)] = 0.0
+        pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)][0] + 0.01]
+    f = rng.choice(pool) if mode == "random_file" else pool[0]
+    start = cur.get(str(f), 0.0)
+    cur[str(f)] = start + D
+    return f, start, infos[str(f)][1], infos[str(f)][0]
 
 
 def pick_avatar(av_dir, state, rng, explicit=None, avatar_url=None, tmp_dir=None):
