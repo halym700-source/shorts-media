@@ -698,11 +698,11 @@ def render(req, out_dir=None, state_lock=None):
                 if st is None:
                     continue
                 if st[0] == "m":
-    p = st[1]
-    layer = scale_alpha(it["layer"], p)
-    paste_clipped(content, layer, 0, it["y"] - off + (1 - p) * 26)
-else:
-    paste_clipped(content, typing_layer(st[1]), 0, it["y"] - off)
+                    p = st[1]
+                    layer = scale_alpha(it["layer"], p)
+                    paste_clipped(content, layer, 0, it["y"] - off + (1 - p) * 26)
+                else:
+                                        paste_clipped(content, typing_layer(st[1]), 0, it["y"] - off)
             panel = Image.new("RGBA", (PW, PH), panel_bg)
             panel.alpha_composite(content, (0, HH))
             panel.alpha_composite(header, (0, 0))
