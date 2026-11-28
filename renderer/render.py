@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
 """
-Sahte sohbet (chat) Shorts videosu üretici.
-
-- Uzun arka plan videosundan istenen süre kadar parça keser (her seferinde bir önceki
-  videoda kullanılmamış kısım).
-- Üstüne telefon sohbet paneli basar: üstte küçük profil resmi + isim, ortada büyük
-  profil resmi + isim, 3-5 sn sonra mesajlar tek tek gelir (yazıyor... animasyonu, kaydırma,
-  bildirim sesi).
-- Çıktı: 1080x1920, 30 fps, H.264 mp4.
-
-Sadece Python standart kütüphanesi + Pillow + ffmpeg gerekir.
+Sahte sohbet (chat) Shorts videosu üretici — Çok Dilli TTS Seslendirmeli Sürüm.
+Desteklenen diller: Danca (da), Norveççe (no), İspanyolca (es), İzlandaca (is), Türkçe (tr), İngilizce (en).
 """
 import array
+import asyncio
 import glob
 import json
 import math
@@ -21,18 +14,29 @@ import re
 import subprocess
 import tempfile
 import time
+import urllib.request
 import uuid
 import wave
 from functools import lru_cache
 from pathlib import Path
 
+import edge_tts
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 W, H = 1080, 1920
-SS = 4  # anti-alias için süper örnekleme katsayısı
+SS = 4
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
 CONFIG_PATH = Path(os.environ.get("CONFIG_PATH", "/config/channels.json"))
+
+VOICE_MAP = {
+    "da": {"female": "da-DK-ChristelNeural", "male": "da-DK-JeppeNeural"},
+    "no": {"female": "nb-NO-PernilleNeural", "male": "nb-NO-FinnNeural"},
+    "es": {"female": "es-ES-ElviraNeural", "male": "es-ES-AlvaroNeural"},
+    "is": {"female": "is-IS-GudrunNeural", "male": "is-IS-GunnarNeural"},
+    "tr": {"female": "tr-TR-EmelNeural", "male": "tr-TR-AhmetNeural"},
+    "en": {"female": "en-US-JennyNeural", "male": "en-US-GuyNeural"},
+}
 
 THEMES = {
     "dark": {
@@ -59,20 +63,9 @@ THEMES = {
     },
 }
 
-# --------------------------------------------------------------------------- fontlar
 FONT_CANDIDATES = {
-    "regular": [
-        "NotoSans-Regular.ttf",
-        "Poppins-Regular.ttf",
-        "Inter-Regular.ttf",
-        "DejaVuSans.ttf",
-    ],
-    "bold": [
-        "NotoSans-Bold.ttf",
-        "Poppins-Bold.ttf",
-        "Inter-Bold.ttf",
-        "DejaVuSans-Bold.ttf",
-    ],
+    "regular": ["NotoSans-Regular.ttf", "Poppins-Regular.ttf", "Inter-Regular.ttf", "DejaVuSans.ttf"],
+    "bold": ["NotoSans-Bold.ttf", "Poppins-Bold.ttf", "Inter-Bold.ttf", "DejaVuSans-Bold.ttf"],
     "emoji": ["NotoColorEmoji.ttf"],
 }
 
@@ -93,9 +86,7 @@ def get_font(path, size):
     return ImageFont.truetype(path, size)
 
 
-EMOJI_RE = re.compile(
-    "[\U0001F000-\U0001FAFF☀-➿⭐⭕⬛⬜⤴⤵©®‼⁉™ℹ]"
-)
+EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF☀-➿⭐⭕⬛⬜⤴⤵©®‼⁉™ℹ]")
 SKIP_CHARS = {"️", "‍"}
 
 
@@ -116,13 +107,18 @@ def tokenize(text):
     return out
 
 
+def clean_for_tts(text):
+    cleaned = "".join(s for kind, s in tokenize(text) if kind == "t")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 class Fonts:
     def __init__(self, regular=None, bold=None):
         self.regular = find_font("regular", regular)
         self.bold = find_font("bold", bold) or self.regular
         self.emoji = find_font("emoji")
         if not self.regular:
-            raise RuntimeError("Hiç font bulunamadı (Noto Sans kurun veya channels.json'da font_regular verin)")
+            raise RuntimeError("Hiç font bulunamadı")
         self._emoji_cache = {}
 
     def path(self, bold):
@@ -156,7 +152,6 @@ class Fonts:
         return total
 
     def draw(self, img, x, cy, text, size, fill, bold=False):
-        """Metni (x, cy-ortalı) çizer; emojiyi renkli yapıştırır. Genişliği döndürür."""
         f = get_font(self.path(bold), size)
         d = ImageDraw.Draw(img)
         cx = x
@@ -193,7 +188,6 @@ class Fonts:
         return text + "…"
 
 
-# --------------------------------------------------------------------------- çizim yardımcıları
 def rgba(c, a=255):
     return (c[0], c[1], c[2], a)
 
@@ -211,10 +205,8 @@ def aa_mask_circle(d):
 
 
 def placeholder_avatar(d, rng):
-    """Dosya yoksa varsayılan 'siluet' profil resmi."""
     hue = rng.random()
     import colorsys
-
     c1 = tuple(int(v * 255) for v in colorsys.hsv_to_rgb(hue, 0.35, 0.95))
     c2 = tuple(int(v * 255) for v in colorsys.hsv_to_rgb(hue, 0.55, 0.65))
     big = d * SS
@@ -246,7 +238,6 @@ def circle_avatar(path, d, rng):
 
 
 def paste_clipped(dst, src, x, y):
-    """alpha_composite ama hedef sınırlarının dışına taşmaya izin verir."""
     x, y = int(x), int(y)
     sx0, sy0 = max(0, -x), max(0, -y)
     sx1, sy1 = min(src.width, dst.width - x), min(src.height, dst.height - y)
@@ -267,18 +258,13 @@ def scale_alpha(img, k):
 def ease_out(x):
     x = min(max(x, 0.0), 1.0)
     return 1 - (1 - x) ** 3
-
-
-# --------------------------------------------------------------------------- panel parçaları
 def draw_header(PW, HH, theme, fonts, name, small_avatar):
     S = 3
     big = Image.new("RGBA", (PW * S, HH * S), rgba(theme["panel_bg"]))
     d = ImageDraw.Draw(big)
     ic = rgba(theme["icon"])
     cy = HH // 2
-    # geri oku
     d.line([(58 * S, (cy - 17) * S), (40 * S, cy * S), (58 * S, (cy + 17) * S)], fill=ic, width=5 * S, joint="curve")
-    # sağ ikonlar: telefon, kamera, bilgi
     xi = PW - 34 - 42
     d.ellipse((xi * S, (cy - 21) * S, (xi + 42) * S, (cy + 21) * S), outline=ic, width=4 * S)
     d.line([((xi + 21) * S, (cy - 3) * S), ((xi + 21) * S, (cy + 10) * S)], fill=ic, width=4 * S)
@@ -294,7 +280,6 @@ def draw_header(PW, HH, theme, fonts, name, small_avatar):
         py = cyp + r * math.sin(math.radians(ang))
         d.ellipse(((px - 7) * S, (py - 7) * S, (px + 7) * S, (py + 7) * S), fill=ic)
     header = big.resize((PW, HH), Image.LANCZOS)
-    # küçük profil resmi + isim
     av = 66
     header.alpha_composite(small_avatar.resize((av, av), Image.LANCZOS), (84, cy - av // 2))
     max_name_w = (xp - 20) - (84 + av + 18)
@@ -362,56 +347,95 @@ def draw_typing_layer(PW, theme, phase, side="them", pad_side=34):
     return layer
 
 
-# --------------------------------------------------------------------------- zamanlama
-def make_schedule(msgs, D, first_delay, typing, rng, tail=2.0, min_gap=1.3):
-    n = len(msgs)
-    weights = [1.0 + len(m["text"]) / 22.0 for m in msgs]
-    while True:
-        G = D - first_delay - tail
-        if n == 1:
-            gaps = []
-            break
-        wsum = sum(weights[: n - 1])
-        gaps = [G * weights[i] / wsum for i in range(n - 1)]
-        if min(gaps) >= min_gap or n <= 2:
-            break
-        n -= 1
-    appear = [first_delay]
-    for g in gaps:
-        appear.append(appear[-1] + g)
-    items = []
-    for i in range(n):
-        m = msgs[i]
-        prev_gap = gaps[i - 1] if i > 0 else first_delay
-        t_type = None
-        if typing and m["side"] == "them":
-            lead = min(1.0, prev_gap - 0.35)
-            if lead >= 0.5:
-                t_type = appear[i] - lead
-        items.append({"side": m["side"], "text": m["text"], "t_appear": appear[i], "t_type": t_type})
-    return items, len(msgs) - n
-
-
 def norm_side(v):
     v = str(v or "").lower()
     return "me" if v in ("me", "out", "right", "ben", "sent") else "them"
 
 
-# --------------------------------------------------------------------------- ses
-def write_sfx(path, D, events, sr=44100):
+async def _gen_single_tts(text, voice, out_mp3):
+    comm = edge_tts.Communicate(text, voice, rate="+6%")
+    await comm.save(str(out_mp3))
+
+
+def synthesize_messages(msgs, channel, gender, tmp_dir):
+    voices = VOICE_MAP.get(channel, VOICE_MAP["en"])
+    them_gender = "female" if gender == "female" else "male"
+    me_gender = "male" if them_gender == "female" else "female"
+    voice_them = voices[them_gender]
+    voice_me = voices[me_gender]
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    results = []
+    for idx, m in enumerate(msgs):
+        spoken = clean_for_tts(m["text"])
+        mp3_path = tmp_dir / f"tts_{idx}.mp3"
+        wav_path = tmp_dir / f"tts_{idx}.wav"
+        voice = voice_them if m["side"] == "them" else voice_me
+        dur = 1.6
+        if spoken:
+            try:
+                loop.run_until_complete(_gen_single_tts(spoken, voice, mp3_path))
+                subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3_path), "-ar", "44100", "-ac", "1", str(wav_path)],
+                    check=True,
+                )
+                with wave.open(str(wav_path), "rb") as w:
+                    dur = max(1.1, w.getnframes() / float(w.getframerate()))
+            except Exception:
+                wav_path = None
+        else:
+            wav_path = None
+        results.append({"wav": wav_path, "dur": dur})
+    loop.close()
+    return results
+
+
+def build_schedule_with_tts(msgs, tts_list, min_duration, first_delay, typing):
+    t = float(first_delay)
+    items = []
+    for i, (m, tts_info) in enumerate(zip(msgs, tts_list)):
+        if t + tts_info["dur"] > 56.0 and i >= 3:
+            break
+        t_type = None
+        if typing and m["side"] == "them":
+            lead = 0.85 if i > 0 else min(1.0, first_delay - 0.35)
+            if lead >= 0.45:
+                t_type = t - lead
+        items.append({
+            "side": m["side"],
+            "text": m["text"],
+            "t_appear": t,
+            "t_type": t_type,
+            "wav": tts_info["wav"],
+            "tts_dur": tts_info["dur"],
+        })
+        t += tts_info["dur"] + 0.45
+    total_D = min(58.0, max(float(min_duration), t + 1.8))
+    return items, total_D, len(msgs) - len(items)
+def write_mixed_audio(path, D, items, use_sfx, sr=44100):
     n = int((D + 0.5) * sr)
-    buf = array.array("h", [0]) * n
-    for t, side in events:
-        f = 660 if side == "me" else 880
-        start = int(t * sr)
-        for i in range(int(0.16 * sr)):
-            if start + i >= n:
-                break
-            tt = i / sr
-            v = math.sin(2 * math.pi * f * tt) * 0.8 + math.sin(2 * math.pi * f * 2 * tt) * 0.2
-            v *= math.exp(-tt * 28) * 0.30
-            s = buf[start + i] + int(v * 32767)
-            buf[start + i] = max(-32768, min(32767, s))
+    buf = array.array("h",) * n
+    for it in items:
+        if use_sfx:
+            f = 660 if it["side"] == "me" else 880
+            start = int(it["t_appear"] * sr)
+            for i in range(int(0.14 * sr)):
+                if start + i >= n:
+                    break
+                tt = i / sr
+                v = (math.sin(2 * math.pi * f * tt) * 0.8 + math.sin(2 * math.pi * f * 2 * tt) * 0.2) * math.exp(-tt * 30) * 0.22
+                s = buf[start + i] + int(v * 32767)
+                buf[start + i] = max(-32768, min(32767, s))
+        if it.get("wav") and Path(it["wav"]).exists():
+            with wave.open(str(it["wav"]), "rb") as w:
+                frames = array.array("h", w.readframes(w.getnframes()))
+            start = int((it["t_appear"] + 0.06) * sr)
+            for i, sample in enumerate(frames):
+                if start + i >= n:
+                    break
+                s = buf[start + i] + int(sample * 0.95)
+                buf[start + i] = max(-32768, min(32767, s))
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
         w.setsampwidth(2)
@@ -419,130 +443,6 @@ def write_sfx(path, D, events, sr=44100):
         w.writeframes(buf.tobytes())
 
 
-# --------------------------------------------------------------------------- seslendirme (TTS)
-# Edge neural sesleri: ücretsiz, anahtarsız (edge-tts paketi). Listede olmayan kanal -> sessiz (sadece bildirim sesi).
-VOICES = {
-    "da": {"female": ["da-DK-ChristelNeural"], "male": ["da-DK-JeppeNeural"]},
-    "no": {"female": ["nb-NO-PernilleNeural", "nb-NO-IselinNeural"], "male": ["nb-NO-FinnNeural"]},
-    "is": {"female": ["is-IS-GudrunNeural"], "male": ["is-IS-GunnarNeural"]},
-    "es": {"female": ["es-ES-ElviraNeural", "es-ES-XimenaNeural"], "male": ["es-ES-AlvaroNeural"]},
-}
-
-
-def clean_tts(text):
-    out = []
-    for kind, s in tokenize(str(text)):
-        if kind == "t":
-            out.append(s)
-    t = re.sub(r"\s+", " ", "".join(out)).strip()
-    return t or "."
-
-
-def voice_spec(channel, gender, age, rng, avoid=None):
-    table = VOICES.get(channel)
-    if not table:
-        return None
-    g = gender if gender in ("female", "male") else rng.choice(["female", "male"])
-    names = table[g]
-    pool = [n for n in names if n != avoid] or names
-    name = rng.choice(pool)
-    rate, pitch = rng.uniform(-3, 5), rng.uniform(-3, 3)
-    if age:
-        if age < 25:
-            rate += 6; pitch += 2
-        elif age > 50:
-            rate -= 4; pitch -= 3
-    if avoid == name:  # aynı ses iki karakterde: ayır
-        pitch += 6 if pitch < 0 else -6
-        rate += 3
-    return {"voice": name, "gender": g, "rate": f"{rate:+.0f}%", "pitch": f"{pitch:+.0f}Hz"}
-
-
-def cast_voices(channel, gender, age, rng):
-    them = voice_spec(channel, gender, age, rng)
-    if them is None:
-        return None
-    me = voice_spec(channel, rng.choice(["female", "male"]), rng.randint(19, 38), rng, avoid=them["voice"])
-    return {"them": them, "me": me}
-
-
-def _fake_tts(text, path):
-    sr = 22050
-    dur = 0.065 * len(text) + 0.4
-    n = int(dur * sr)
-    buf = array.array("h", [0]) * n
-    for i in range(n):
-        env = 0.5 + 0.5 * math.sin(2 * math.pi * 3.2 * i / sr)
-        buf[i] = int(9000 * env * math.sin(2 * math.pi * 180 * i / sr))
-    with wave.open(str(path), "wb") as w:
-        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(buf.tobytes())
-
-
-def synth(text, spec, path):
-    if os.environ.get("TTS_PROVIDER") == "fake":
-        _fake_tts(text, path)
-        return
-    import asyncio
-    import edge_tts
-
-    async def go():
-        await edge_tts.Communicate(text, spec["voice"], rate=spec["rate"], pitch=spec["pitch"]).save(str(path))
-
-    last = None
-    for attempt in range(4):
-        try:
-            asyncio.run(go())
-            if Path(path).exists() and Path(path).stat().st_size > 1000:
-                return
-        except Exception as e:  # noqa: BLE001
-            last = e
-        time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"TTS başarısız ({spec['voice']}): {last}")
-
-
-def make_voiced_schedule(msgs, durs, first_delay, typing, rng, max_total, tail=1.6):
-    items, t, prev_end = [], first_delay, None
-    for i, m in enumerate(msgs):
-        gap = None
-        if i > 0:
-            gap = rng.uniform(1.2, 1.7) if m["side"] == "them" else rng.uniform(0.55, 0.95)
-            t = prev_end + gap
-        end = t + 0.18 + durs[i]
-        if i >= 2 and end + tail > max_total:
-            break
-        t_type = None
-        if typing and m["side"] == "them" and gap is not None:
-            lead = min(1.0, gap - 0.25)
-            if lead >= 0.5:
-                t_type = t - lead
-        items.append({"side": m["side"], "text": m["text"], "t_appear": t, "t_type": t_type, "t_voice": t + 0.18, "dur": durs[i]})
-        prev_end = end
-    return items, len(msgs) - len(items), prev_end + tail
-
-
-def build_audio(tmp, D, items, sfx_path, out_path):
-    """Sesler + bildirim sesi: bildirim, konuşma üstünde otomatik kısılır (sidechain)."""
-    ins = []
-    fl = []
-    vk = [it for it in items if it.get("voice_file")]
-    for k, it in enumerate(vk):
-        ins += ["-i", str(it["voice_file"])]
-        ms = int(it["t_voice"] * 1000)
-        fl.append(f"[{k}:a]aresample=44100,aformat=channel_layouts=mono,adelay={ms}|{ms}[a{k}]")
-    n = len(vk)
-    ins += ["-i", str(sfx_path)]
-    fl.append("".join(f"[a{k}]" for k in range(n)) + f"amix=inputs={n}:normalize=0:dropout_transition=0,loudnorm=I=-15:TP=-1.5:LRA=9,apad=whole_dur={D:.3f}[v]")
-    fl.append("[v]asplit=2[vA][vB]")
-    fl.append(f"[{n}:a]volume=0.5[s0]")
-    fl.append("[s0][vB]sidechaincompress=threshold=0.01:ratio=12:attack=3:release=350[sd]")
-    fl.append(f"[vA][sd]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95,atrim=0:{D:.3f}[out]")
-    cmd = ["ffmpeg", "-y", "-loglevel", "error"] + ins + ["-filter_complex", ";".join(fl), "-map", "[out]", "-ar", "44100", "-ac", "1", str(out_path)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError("ses karışımı hata verdi: " + r.stderr[-600:])
-
-
-# --------------------------------------------------------------------------- arka plan & avatar seçimi
 VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
 IMG_EXT = {".jpg", ".jpeg", ".png", ".webp"}
 
@@ -571,7 +471,28 @@ def save_state(st):
     (DATA_DIR / "state.json").write_text(json.dumps(st, indent=2, ensure_ascii=False))
 
 
-def pick_background(bg_dir, D, mode, state, rng, explicit=None):
+def download_if_url(url_or_path, dst_path):
+    s = str(url_or_path or "").strip()
+    if s.startswith("http://") or s.startswith("https://"):
+        req = urllib.request.Request(s, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(dst_path, "wb") as f:
+            f.write(resp.read())
+        return str(dst_path)
+    return s
+
+
+def pick_background(bg_dir, D, mode, state, rng, explicit=None, bg_urls=None, tmp_dir=None):
+    if bg_urls and isinstance(bg_urls, list) and len(bg_urls) > 0:
+        url = rng.choice(bg_urls)
+        dl_path = tmp_dir / f"bg_{uuid.uuid4().hex[:6]}.mp4"
+        download_if_url(url, dl_path)
+        length, has_audio = probe(dl_path)
+        cur = state.setdefault("cursor", {})
+        start = cur.get(url, 0.0)
+        if start + D > length:
+            start = 0.0
+        cur[url] = start + D
+        return dl_path, start, has_audio, length
     if explicit:
         p = Path(explicit)
         if not p.is_absolute():
@@ -581,30 +502,27 @@ def pick_background(bg_dir, D, mode, state, rng, explicit=None):
         return p, start, has_audio, length
     files = sorted(f for f in Path(bg_dir).glob("*") if f.suffix.lower() in VIDEO_EXT)
     if not files:
-        raise RuntimeError(f"Arka plan videosu yok: {bg_dir} klasörüne mp4 koyun")
+        raise RuntimeError(f"Arka plan videosu yok: {bg_dir}")
     infos = {str(f): probe(f) for f in files}
     cur = state.setdefault("cursor", {})
-
-    def eligible():
-        return [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)][0] + 0.01]
-
-    pool = eligible()
-    if not pool:  # hepsi tükendi -> başa sar
+    pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)] + 0.01]
+    if not pool:
         for f in files:
             cur[str(f)] = 0.0
-        pool = eligible()
-    if not pool:
-        raise RuntimeError(f"Arka plan videoları istenen süreden ({D}s) kısa: {bg_dir}")
-    f = rng.choice(pool) if mode == "random_file" else pool[0]
+        pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)] + 0.01]
+    f = rng.choice(pool) if mode == "random_file" else pool
     start = cur.get(str(f), 0.0)
-    if mode == "random_start":
-        start = rng.uniform(0, infos[str(f)][0] - D)
-    else:
-        cur[str(f)] = start + D
-    return f, start, infos[str(f)][1], infos[str(f)][0]
+    cur[str(f)] = start + D
+    return f, start, infos[str(f)], infos[str(f)]
 
 
-def pick_avatar(av_dir, state, rng, explicit=None):
+def pick_avatar(av_dir, state, rng, explicit=None, avatar_url=None, tmp_dir=None):
+    if avatar_url:
+        try:
+            dl_path = tmp_dir / f"av_{uuid.uuid4().hex[:6]}.jpg"
+            return download_if_url(avatar_url, dl_path)
+        except Exception:
+            return None
     if explicit:
         p = Path(explicit)
         return str(p if p.is_absolute() else Path(av_dir) / explicit)
@@ -614,89 +532,12 @@ def pick_avatar(av_dir, state, rng, explicit=None):
     if not files:
         return None
     used = state.setdefault("avatars_used", {}).setdefault(str(av_dir), [])
-    left = [f for f in files if f not in used]
-    if not left:
-        used.clear()
-        left = files
+    left = [f for f in files if f not in used] or files
     f = rng.choice(left)
     used.append(f)
     return f
 
 
-
-# --------------------------------------------------------------------------- URL'den indirme (n8n Cloud için)
-import hashlib
-import urllib.request
-from urllib.parse import urlparse
-
-CACHE_DIR = DATA_DIR / "cache"
-MAX_DOWNLOAD = 3 * 1024 * 1024 * 1024  # 3 GB
-
-
-def cache_path(url, dest_dir, allowed_ext, default_ext):
-    ext = Path(urlparse(url).path).suffix.lower()
-    if ext not in allowed_ext:
-        ext = default_ext
-    return Path(dest_dir) / (hashlib.sha1(url.encode()).hexdigest()[:16] + ext)
-
-
-def download(url, dest_dir, allowed_ext, default_ext):
-    """Doğrudan indirme linkini cache'e indirir (aynı link ikinci kez indirilmez)."""
-    if urlparse(url).scheme not in ("http", "https"):
-        raise ValueError(f"Geçersiz link: {url[:80]}")
-    dest = cache_path(url, dest_dir, allowed_ext, default_ext)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and dest.stat().st_size > 0:
-        return dest
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (shorts-factory)"})
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as fh:
-        ctype = (r.headers.get("Content-Type") or "").lower()
-        if "text/html" in ctype:
-            tmp.unlink(missing_ok=True)
-            raise ValueError(f"Bu link doğrudan dosya indirmiyor (HTML sayfası döndü): {url[:80]}")
-        total = 0
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_DOWNLOAD:
-                tmp.unlink(missing_ok=True)
-                raise ValueError("Dosya çok büyük")
-            fh.write(chunk)
-    tmp.replace(dest)
-    return dest
-
-
-def pick_background_url(urls, D, state, rng):
-    """URL listesinden sıradaki kullanılmamış parçayı seçer; sadece gerekeni indirir."""
-    cur = state.setdefault("cursor", {})
-    order = [u for u in urls if u]
-    rng.shuffle(order)
-    if not order:
-        raise RuntimeError("background_urls boş")
-    for _ in range(2):
-        for u in order:
-            p = download(u, CACHE_DIR / "backgrounds", VIDEO_EXT, ".mp4")
-            length, has_audio = probe(p)
-            c = cur.get(str(p), 0.0)
-            if c + D <= length + 0.01:
-                cur[str(p)] = c + D
-                return p, c, has_audio, length
-        for u in order:  # hepsi tükendi -> başa sar
-            cur[str(CACHE_DIR / "backgrounds" / (hashlib.sha1(u.encode()).hexdigest()[:16] + (Path(urlparse(u).path).suffix.lower() if Path(urlparse(u).path).suffix.lower() in VIDEO_EXT else ".mp4")))] = 0.0
-    raise RuntimeError(f"Arka plan videoları istenen süreden ({D}s) kısa")
-
-
-def fetch_avatar(url):
-    p = download(url, CACHE_DIR / "avatars", IMG_EXT, ".jpg")
-    with Image.open(p) as im:
-        im.verify()
-    return str(p)
-
-
-# --------------------------------------------------------------------------- ana render
 def deep_merge(a, b):
     out = dict(a)
     for k, v in (b or {}).items():
@@ -711,19 +552,16 @@ def load_config():
     if CONFIG_PATH.exists():
         return json.loads(CONFIG_PATH.read_text())
     return {"defaults": {}, "channels": {}}
-
-
 def render(req, out_dir=None, state_lock=None):
     cfgfile = load_config()
     channel = req.get("channel") or "default"
     cfg = deep_merge(deep_merge(DEFAULTS, cfgfile.get("defaults", {})), cfgfile.get("channels", {}).get(channel, {}))
-    for k in ("duration", "max_duration", "voice", "theme", "first_delay", "typing_indicator", "sfx", "keep_bg_audio", "font_size", "subtitle", "background_mode"):
+    for k in ("duration", "theme", "first_delay", "typing_indicator", "sfx", "keep_bg_audio", "font_size", "subtitle", "background_mode"):
         if req.get(k) is not None:
             cfg[k] = req[k]
 
     seed = req.get("seed")
     rng = random.Random(seed if seed is not None else time.time_ns())
-    D = float(cfg["duration"])
     FPS = int(cfg["fps"])
     theme = THEMES.get(cfg["theme"], THEMES["dark"])
     fonts = Fonts(cfg.get("font_regular"), cfg.get("font_bold"))
@@ -736,54 +574,26 @@ def render(req, out_dir=None, state_lock=None):
     if not raw_msgs:
         raise ValueError("messages boş")
 
-    state = load_state()
-    bg_dir = cfg["background_dir"]
     tmp = Path(tempfile.mkdtemp(prefix="render_"))
-    av_path = None
-    if req.get("avatar_url"):
-        try:
-            av_path = fetch_avatar(req["avatar_url"])
-        except Exception as e:  # noqa: BLE001
-            print("[avatar] indirilemedi, yedek kullanılıyor:", e, flush=True)
-    if av_path is None:
-        av_path = pick_avatar(cfg["avatar_dir"], state, rng, req.get("avatar"))
+    tts_list = synthesize_messages(raw_msgs, channel, req.get("gender"), tmp)
 
     first_delay = req.get("first_delay")
     if first_delay is None:
         lo, hi = cfg["first_delay"]
         first_delay = rng.uniform(lo, hi)
-    voices = cast_voices(channel, req.get("gender"), req.get("age"), rng) if cfg.get("voice", True) else None
-    voiced = False
-    if voices:
-        try:
-            durs = []
-            for i, m in enumerate(raw_msgs):
-                f = tmp / f"v{i}.mp3"
-                synth(clean_tts(m["text"]), voices[m["side"]], f)
-                m["voice_file"] = f
-                durs.append(probe(f)[0])
-            items, dropped, D_new = make_voiced_schedule(raw_msgs, durs, float(first_delay), cfg["typing_indicator"], rng, float(cfg.get("max_duration", 58)))
-            for it, m in zip(items, raw_msgs):
-                it["voice_file"] = m["voice_file"]
-            D = max(D, D_new)
-            D = min(D, float(cfg.get("max_duration", 58)))
-            voiced = True
-        except Exception as e:  # noqa: BLE001
-            print("[tts] seslendirme yapılamadı, sessiz devam ediliyor:", e, flush=True)
-            voiced = False
-    if not voiced:
-        items, dropped = make_schedule(raw_msgs, D, float(first_delay), cfg["typing_indicator"], rng)
-    if req.get("background_urls"):
-        bg_path, bg_start, bg_has_audio, bg_len = pick_background_url(req["background_urls"], D, state, rng)
-    else:
-        bg_path, bg_start, bg_has_audio, bg_len = pick_background(bg_dir, D, cfg["background_mode"], state, rng, req.get("background"))
+    items, D, dropped = build_schedule_with_tts(raw_msgs, tts_list, cfg["duration"], float(first_delay), cfg["typing_indicator"])
 
-    # ------- panel ölçüleri
+    state = load_state()
+    bg_path, bg_start, bg_has_audio, _ = pick_background(
+        cfg["background_dir"], D, cfg["background_mode"], state, rng, req.get("background"), req.get("background_urls"), tmp
+    )
+    av_path = pick_avatar(cfg["avatar_dir"], state, rng, req.get("avatar"), req.get("avatar_url"), tmp)
+
     PW, PH, TOP = cfg["panel"]["width"], cfg["panel"]["height"], cfg["panel"]["top"]
     HH = 118
     BOTTOM_PAD = 28
     VH = PH - HH
-    M = 50  # gölge payı
+    M = 50
     OW, OH = PW + 2 * M, PH + 2 * M
     size = int(cfg["font_size"])
 
@@ -801,8 +611,7 @@ def render(req, out_dir=None, state_lock=None):
         y += it["h"]
         prev_side = it["side"]
 
-    # kaydırma anahtar kareleri
-    scroll_keys = []  # (t, from, to)
+    scroll_keys = []
     target = 0.0
 
     def scroll_at(t):
@@ -833,15 +642,9 @@ def render(req, out_dir=None, state_lock=None):
             typing_cache[phase_idx] = draw_typing_layer(PW, theme, phase_idx / 12.0)
         return typing_cache[phase_idx]
 
-    # ------- ses
-    sfx_path = tmp / "sfx.wav"
-    write_sfx(sfx_path, D, [(it["t_appear"], it["side"]) for it in items] if cfg["sfx"] else [])
-    if voiced:
-        audio_path = tmp / "audio.wav"
-        build_audio(tmp, D, items, sfx_path, audio_path)
-        sfx_path = audio_path
+    audio_path = tmp / "mixed_audio.wav"
+    write_mixed_audio(audio_path, D, items, bool(cfg["sfx"]))
 
-    # ------- ffmpeg
     stamp = time.strftime("%Y%m%d_%H%M%S")
     out_name = f"{channel}_{stamp}_{uuid.uuid4().hex[:6]}.mp4"
     out_path = out_dir / out_name
@@ -852,7 +655,7 @@ def render(req, out_dir=None, state_lock=None):
         f"[bg][1:v]overlay={ox}:{oy}:format=auto:shortest=1[v]"
     )
     if use_bg_audio:
-        fc += ";[0:a]volume=0.25[ba];[ba][2:a]amix=inputs=2:duration=longest:dropout_transition=0,volume=2[a]"
+        fc += ";[0:a]volume=0.18[ba];[ba][2:a]amix=inputs=2:duration=longest:dropout_transition=0,volume=2[a]"
         amap = "[a]"
     else:
         amap = "2:a"
@@ -860,7 +663,7 @@ def render(req, out_dir=None, state_lock=None):
         "ffmpeg", "-y", "-loglevel", "error",
         "-ss", f"{bg_start:.3f}", "-t", f"{D:.3f}", "-i", str(bg_path),
         "-f", "rawvideo", "-pix_fmt", "rgba", "-s", f"{OW}x{OH}", "-r", str(FPS), "-i", "-",
-        "-i", str(sfx_path),
+        "-i", str(audio_path),
         "-filter_complex", fc, "-map", "[v]", "-map", amap, "-t", f"{D:.3f}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(out_path),
@@ -894,12 +697,12 @@ def render(req, out_dir=None, state_lock=None):
             for it, st in zip(items, states):
                 if st is None:
                     continue
-                if st[0] == "m":
-                    p = st[1]
+                if st == "m":
+                    p = st
                     layer = scale_alpha(it["layer"], p)
                     paste_clipped(content, layer, 0, it["y"] - off + (1 - p) * 26)
                 else:
-                    paste_clipped(content, typing_layer(st[1]), 0, it["y"] - off)
+                    paste_clipped(content, typing_layer(st), 0, it["y"] - off)
             panel = Image.new("RGBA", (PW, PH), panel_bg)
             panel.alpha_composite(content, (0, HH))
             panel.alpha_composite(header, (0, 0))
@@ -931,14 +734,9 @@ def render(req, out_dir=None, state_lock=None):
         "file": out_name,
         "path": str(out_path),
         "channel": channel,
-        "background": str(bg_path),
-        "background_start": round(bg_start, 2),
-        "avatar": av_path,
-        "voiced": voiced,
-        "duration": D,
+        "duration": round(D, 2),
         "messages_used": len(items),
         "messages_dropped": dropped,
-        "first_message_at": round(items[0]["t_appear"], 2),
     }
 
 
@@ -946,15 +744,13 @@ DEFAULTS = {
     "duration": 30,
     "fps": 30,
     "theme": "dark",
-    "first_delay": [0.2, 0.4],
-    "max_duration": 58,
-    "voice": True,
+    "first_delay": [2.5, 4.0],
     "typing_indicator": True,
     "sfx": True,
     "keep_bg_audio": False,
     "font_size": 34,
     "subtitle": "",
-    "background_mode": "random_file",  # random_file | random_start | first_file
+    "background_mode": "random_file",
     "background_dir": str(DATA_DIR / "backgrounds"),
     "avatar_dir": str(DATA_DIR / "avatars"),
     "panel": {"width": 780, "height": 920, "top": 230},
@@ -963,6 +759,5 @@ DEFAULTS = {
 
 if __name__ == "__main__":
     import sys
-
-    req = json.load(open(sys.argv[1])) if len(sys.argv) > 1 else json.load(sys.stdin)
+    req = json.load(open(sys.argv)) if len(sys.argv) > 1 else json.load(sys.stdin)
     print(json.dumps(render(req), ensure_ascii=False, indent=2))
