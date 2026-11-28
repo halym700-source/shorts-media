@@ -1,0 +1,36 @@
+{
+  "defaults": {
+    "duration": 30,
+    "theme": "dark",
+    "first_delay": [
+      3,
+      5
+    ],
+    "typing_indicator": true,
+    "sfx": true,
+    "keep_bg_audio": false,
+    "font_size": 34,
+    "background_mode": "random_file",
+    "background_dir": "/data/backgrounds",
+    "avatar_dir": "/data/avatars",
+    "panel": {
+      "width": 780,
+      "height": 920,
+      "top": 230
+    }
+  },
+  "channels": {
+    "da": {
+      "avatar_dir": "/data/avatars"
+    },
+    "no": {
+      "avatar_dir": "/data/avatars"
+    },
+    "lb": {
+      "avatar_dir": "/data/avatars"
+    },
+    "is": {
+      "avatar_dir": "/data/avatars"
+    }
+  }
+}

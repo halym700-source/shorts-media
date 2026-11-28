@@ -1,0 +1,75 @@
+name: render
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "n8n tarafından üretilen benzersiz iş numarası"
+        required: true
+      request:
+        description: "Render isteği (JSON)"
+        required: true
+
+# Aynı anda tek video: arka plan imleci (state/state.json) çakışmasın
+concurrency:
+  group: render
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Gerekenleri kur
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-ui-core fonts-noto-color-emoji
+          pip install -q "Pillow>=10"
+
+      - name: Videoyu üret
+        env:
+          REQUEST: ${{ inputs.request }}
+          JOB_ID: ${{ inputs.job_id }}
+          DATA_DIR: /home/runner/data
+          CONFIG_PATH: ${{ github.workspace }}/renderer/channels.json
+        run: |
+          mkdir -p "$DATA_DIR/output"
+          cp state/state.json "$DATA_DIR/state.json"
+          printf '%s' "$REQUEST" > "$RUNNER_TEMP/request.json"
+          python -u renderer/render.py "$RUNNER_TEMP/request.json" | tee "$RUNNER_TEMP/result.json"
+          cp "$DATA_DIR/state.json" state/state.json
+          cp "$DATA_DIR"/output/*.mp4 "$RUNNER_TEMP/video.mp4"
+
+      - name: Videoyu release olarak yükle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          gh release create "job-$JOB_ID" "$RUNNER_TEMP/video.mp4" \
+            --title "job-$JOB_ID" --notes "otomatik üretildi (n8n)"
+
+      - name: Arka plan imlecini kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/state.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "state: arka plan imleci güncellendi"
+          for i in 1 2 3; do git pull --rebase -q && git push -q && break || sleep 5; done
+
+      - name: Eski job release'lerini temizle (1 günden eski)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 100 --json tagName,createdAt \
+            | jq -r '.[] | select(.tagName|startswith("job-")) | select((now - (.createdAt|fromdate)) > 86400) | .tagName' \
+            | while read -r t; do gh release delete "$t" --yes --cleanup-tag || true; done
