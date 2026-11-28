@@ -420,11 +420,12 @@ def write_sfx(path, D, events, sr=44100):
 
 
 # --------------------------------------------------------------------------- seslendirme (TTS)
-# Edge neural sesleri: ücretsiz, anahtarsız (edge-tts paketi). Luxembourgish için ses yok -> metin-only.
+# Edge neural sesleri: ücretsiz, anahtarsız (edge-tts paketi). Listede olmayan kanal -> sessiz (sadece bildirim sesi).
 VOICES = {
     "da": {"female": ["da-DK-ChristelNeural"], "male": ["da-DK-JeppeNeural"]},
     "no": {"female": ["nb-NO-PernilleNeural", "nb-NO-IselinNeural"], "male": ["nb-NO-FinnNeural"]},
     "is": {"female": ["is-IS-GudrunNeural"], "male": ["is-IS-GunnarNeural"]},
+    "es": {"female": ["es-ES-ElviraNeural", "es-ES-XimenaNeural"], "male": ["es-ES-AlvaroNeural"]},
 }
 
 
@@ -510,8 +511,8 @@ def make_voiced_schedule(msgs, durs, first_delay, typing, rng, max_total, tail=1
         if i >= 2 and end + tail > max_total:
             break
         t_type = None
-        if typing and m["side"] == "them":
-            lead = 1.0 if gap is None else min(1.0, gap - 0.25)
+        if typing and m["side"] == "them" and gap is not None:
+            lead = min(1.0, gap - 0.25)
             if lead >= 0.5:
                 t_type = t - lead
         items.append({"side": m["side"], "text": m["text"], "t_appear": t, "t_type": t_type, "t_voice": t + 0.18, "dur": durs[i]})
@@ -945,7 +946,7 @@ DEFAULTS = {
     "duration": 30,
     "fps": 30,
     "theme": "dark",
-    "first_delay": [3, 5],
+    "first_delay": [0.2, 0.4],
     "max_duration": 58,
     "voice": True,
     "typing_indicator": True,

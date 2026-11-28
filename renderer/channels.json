@@ -3,8 +3,8 @@
     "duration": 30,
     "theme": "dark",
     "first_delay": [
-      3,
-      5
+      0.2,
+      0.4
     ],
     "typing_indicator": true,
     "sfx": true,
@@ -26,10 +26,10 @@
     "no": {
       "avatar_dir": "/data/avatars"
     },
-    "lb": {
+    "is": {
       "avatar_dir": "/data/avatars"
     },
-    "is": {
+    "es": {
       "avatar_dir": "/data/avatars"
     }
   }
