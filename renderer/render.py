@@ -409,7 +409,7 @@ def write_sfx(path, D, events, sr=44100):
                 break
             tt = i / sr
             v = math.sin(2 * math.pi * f * tt) * 0.8 + math.sin(2 * math.pi * f * 2 * tt) * 0.2
-            v *= math.exp(-tt * 28) * 0.38
+            v *= math.exp(-tt * 28) * 0.30
             s = buf[start + i] + int(v * 32767)
             buf[start + i] = max(-32768, min(32767, s))
     with wave.open(str(path), "wb") as w:
@@ -417,6 +417,128 @@ def write_sfx(path, D, events, sr=44100):
         w.setsampwidth(2)
         w.setframerate(sr)
         w.writeframes(buf.tobytes())
+
+
+# --------------------------------------------------------------------------- seslendirme (TTS)
+# Edge neural sesleri: ücretsiz, anahtarsız (edge-tts paketi). Luxembourgish için ses yok -> metin-only.
+VOICES = {
+    "da": {"female": ["da-DK-ChristelNeural"], "male": ["da-DK-JeppeNeural"]},
+    "no": {"female": ["nb-NO-PernilleNeural", "nb-NO-IselinNeural"], "male": ["nb-NO-FinnNeural"]},
+    "is": {"female": ["is-IS-GudrunNeural"], "male": ["is-IS-GunnarNeural"]},
+}
+
+
+def clean_tts(text):
+    out = []
+    for kind, s in tokenize(str(text)):
+        if kind == "t":
+            out.append(s)
+    t = re.sub(r"\s+", " ", "".join(out)).strip()
+    return t or "."
+
+
+def voice_spec(channel, gender, age, rng, avoid=None):
+    table = VOICES.get(channel)
+    if not table:
+        return None
+    g = gender if gender in ("female", "male") else rng.choice(["female", "male"])
+    names = table[g]
+    pool = [n for n in names if n != avoid] or names
+    name = rng.choice(pool)
+    rate, pitch = rng.uniform(-3, 5), rng.uniform(-3, 3)
+    if age:
+        if age < 25:
+            rate += 6; pitch += 2
+        elif age > 50:
+            rate -= 4; pitch -= 3
+    if avoid == name:  # aynı ses iki karakterde: ayır
+        pitch += 6 if pitch < 0 else -6
+        rate += 3
+    return {"voice": name, "gender": g, "rate": f"{rate:+.0f}%", "pitch": f"{pitch:+.0f}Hz"}
+
+
+def cast_voices(channel, gender, age, rng):
+    them = voice_spec(channel, gender, age, rng)
+    if them is None:
+        return None
+    me = voice_spec(channel, rng.choice(["female", "male"]), rng.randint(19, 38), rng, avoid=them["voice"])
+    return {"them": them, "me": me}
+
+
+def _fake_tts(text, path):
+    sr = 22050
+    dur = 0.065 * len(text) + 0.4
+    n = int(dur * sr)
+    buf = array.array("h", [0]) * n
+    for i in range(n):
+        env = 0.5 + 0.5 * math.sin(2 * math.pi * 3.2 * i / sr)
+        buf[i] = int(9000 * env * math.sin(2 * math.pi * 180 * i / sr))
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(buf.tobytes())
+
+
+def synth(text, spec, path):
+    if os.environ.get("TTS_PROVIDER") == "fake":
+        _fake_tts(text, path)
+        return
+    import asyncio
+    import edge_tts
+
+    async def go():
+        await edge_tts.Communicate(text, spec["voice"], rate=spec["rate"], pitch=spec["pitch"]).save(str(path))
+
+    last = None
+    for attempt in range(4):
+        try:
+            asyncio.run(go())
+            if Path(path).exists() and Path(path).stat().st_size > 1000:
+                return
+        except Exception as e:  # noqa: BLE001
+            last = e
+        time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"TTS başarısız ({spec['voice']}): {last}")
+
+
+def make_voiced_schedule(msgs, durs, first_delay, typing, rng, max_total, tail=1.6):
+    items, t, prev_end = [], first_delay, None
+    for i, m in enumerate(msgs):
+        gap = None
+        if i > 0:
+            gap = rng.uniform(1.2, 1.7) if m["side"] == "them" else rng.uniform(0.55, 0.95)
+            t = prev_end + gap
+        end = t + 0.18 + durs[i]
+        if i >= 2 and end + tail > max_total:
+            break
+        t_type = None
+        if typing and m["side"] == "them":
+            lead = 1.0 if gap is None else min(1.0, gap - 0.25)
+            if lead >= 0.5:
+                t_type = t - lead
+        items.append({"side": m["side"], "text": m["text"], "t_appear": t, "t_type": t_type, "t_voice": t + 0.18, "dur": durs[i]})
+        prev_end = end
+    return items, len(msgs) - len(items), prev_end + tail
+
+
+def build_audio(tmp, D, items, sfx_path, out_path):
+    """Sesler + bildirim sesi: bildirim, konuşma üstünde otomatik kısılır (sidechain)."""
+    ins = []
+    fl = []
+    vk = [it for it in items if it.get("voice_file")]
+    for k, it in enumerate(vk):
+        ins += ["-i", str(it["voice_file"])]
+        ms = int(it["t_voice"] * 1000)
+        fl.append(f"[{k}:a]aresample=44100,aformat=channel_layouts=mono,adelay={ms}|{ms}[a{k}]")
+    n = len(vk)
+    ins += ["-i", str(sfx_path)]
+    fl.append("".join(f"[a{k}]" for k in range(n)) + f"amix=inputs={n}:normalize=0:dropout_transition=0,loudnorm=I=-15:TP=-1.5:LRA=9,apad=whole_dur={D:.3f}[v]")
+    fl.append("[v]asplit=2[vA][vB]")
+    fl.append(f"[{n}:a]volume=0.5[s0]")
+    fl.append("[s0][vB]sidechaincompress=threshold=0.01:ratio=12:attack=3:release=350[sd]")
+    fl.append(f"[vA][sd]amix=inputs=2:normalize=0:duration=first,alimiter=limit=0.95,atrim=0:{D:.3f}[out]")
+    cmd = ["ffmpeg", "-y", "-loglevel", "error"] + ins + ["-filter_complex", ";".join(fl), "-map", "[out]", "-ar", "44100", "-ac", "1", str(out_path)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("ses karışımı hata verdi: " + r.stderr[-600:])
 
 
 # --------------------------------------------------------------------------- arka plan & avatar seçimi
@@ -594,7 +716,7 @@ def render(req, out_dir=None, state_lock=None):
     cfgfile = load_config()
     channel = req.get("channel") or "default"
     cfg = deep_merge(deep_merge(DEFAULTS, cfgfile.get("defaults", {})), cfgfile.get("channels", {}).get(channel, {}))
-    for k in ("duration", "theme", "first_delay", "typing_indicator", "sfx", "keep_bg_audio", "font_size", "subtitle", "background_mode"):
+    for k in ("duration", "max_duration", "voice", "theme", "first_delay", "typing_indicator", "sfx", "keep_bg_audio", "font_size", "subtitle", "background_mode"):
         if req.get(k) is not None:
             cfg[k] = req[k]
 
@@ -615,10 +737,7 @@ def render(req, out_dir=None, state_lock=None):
 
     state = load_state()
     bg_dir = cfg["background_dir"]
-    if req.get("background_urls"):
-        bg_path, bg_start, bg_has_audio, bg_len = pick_background_url(req["background_urls"], D, state, rng)
-    else:
-        bg_path, bg_start, bg_has_audio, bg_len = pick_background(bg_dir, D, cfg["background_mode"], state, rng, req.get("background"))
+    tmp = Path(tempfile.mkdtemp(prefix="render_"))
     av_path = None
     if req.get("avatar_url"):
         try:
@@ -632,7 +751,31 @@ def render(req, out_dir=None, state_lock=None):
     if first_delay is None:
         lo, hi = cfg["first_delay"]
         first_delay = rng.uniform(lo, hi)
-    items, dropped = make_schedule(raw_msgs, D, float(first_delay), cfg["typing_indicator"], rng)
+    voices = cast_voices(channel, req.get("gender"), req.get("age"), rng) if cfg.get("voice", True) else None
+    voiced = False
+    if voices:
+        try:
+            durs = []
+            for i, m in enumerate(raw_msgs):
+                f = tmp / f"v{i}.mp3"
+                synth(clean_tts(m["text"]), voices[m["side"]], f)
+                m["voice_file"] = f
+                durs.append(probe(f)[0])
+            items, dropped, D_new = make_voiced_schedule(raw_msgs, durs, float(first_delay), cfg["typing_indicator"], rng, float(cfg.get("max_duration", 58)))
+            for it, m in zip(items, raw_msgs):
+                it["voice_file"] = m["voice_file"]
+            D = max(D, D_new)
+            D = min(D, float(cfg.get("max_duration", 58)))
+            voiced = True
+        except Exception as e:  # noqa: BLE001
+            print("[tts] seslendirme yapılamadı, sessiz devam ediliyor:", e, flush=True)
+            voiced = False
+    if not voiced:
+        items, dropped = make_schedule(raw_msgs, D, float(first_delay), cfg["typing_indicator"], rng)
+    if req.get("background_urls"):
+        bg_path, bg_start, bg_has_audio, bg_len = pick_background_url(req["background_urls"], D, state, rng)
+    else:
+        bg_path, bg_start, bg_has_audio, bg_len = pick_background(bg_dir, D, cfg["background_mode"], state, rng, req.get("background"))
 
     # ------- panel ölçüleri
     PW, PH, TOP = cfg["panel"]["width"], cfg["panel"]["height"], cfg["panel"]["top"]
@@ -690,9 +833,12 @@ def render(req, out_dir=None, state_lock=None):
         return typing_cache[phase_idx]
 
     # ------- ses
-    tmp = Path(tempfile.mkdtemp(prefix="render_"))
     sfx_path = tmp / "sfx.wav"
     write_sfx(sfx_path, D, [(it["t_appear"], it["side"]) for it in items] if cfg["sfx"] else [])
+    if voiced:
+        audio_path = tmp / "audio.wav"
+        build_audio(tmp, D, items, sfx_path, audio_path)
+        sfx_path = audio_path
 
     # ------- ffmpeg
     stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -784,10 +930,11 @@ def render(req, out_dir=None, state_lock=None):
         "file": out_name,
         "path": str(out_path),
         "channel": channel,
-        "duration": D,
         "background": str(bg_path),
         "background_start": round(bg_start, 2),
         "avatar": av_path,
+        "voiced": voiced,
+        "duration": D,
         "messages_used": len(items),
         "messages_dropped": dropped,
         "first_message_at": round(items[0]["t_appear"], 2),
@@ -799,6 +946,8 @@ DEFAULTS = {
     "fps": 30,
     "theme": "dark",
     "first_delay": [3, 5],
+    "max_duration": 58,
+    "voice": True,
     "typing_indicator": True,
     "sfx": True,
     "keep_bg_audio": False,

@@ -33,7 +33,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-noto-ui-core fonts-noto-color-emoji
-          pip install -q "Pillow>=10"
+          pip install -q "Pillow>=10" edge-tts
 
       - name: Videoyu üret
         env:
