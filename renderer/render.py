@@ -415,7 +415,7 @@ def build_schedule_with_tts(msgs, tts_list, min_duration, first_delay, typing):
     return items, total_D, len(msgs) - len(items)
 def write_mixed_audio(path, D, items, use_sfx, sr=44100):
     n = int((D + 0.5) * sr)
-    buf = array.array("h",) * n
+    buf = array.array("h", [0]) * n
     for it in items:
         if use_sfx:
             f = 660 if it["side"] == "me" else 880
@@ -505,15 +505,15 @@ def pick_background(bg_dir, D, mode, state, rng, explicit=None, bg_urls=None, tm
         raise RuntimeError(f"Arka plan videosu yok: {bg_dir}")
     infos = {str(f): probe(f) for f in files}
     cur = state.setdefault("cursor", {})
-    pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)] + 0.01]
-    if not pool:
-        for f in files:
-            cur[str(f)] = 0.0
-        pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)] + 0.01]
-    f = rng.choice(pool) if mode == "random_file" else pool
-    start = cur.get(str(f), 0.0)
-    cur[str(f)] = start + D
-    return f, start, infos[str(f)], infos[str(f)]
+    pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)][0] + 0.01]
+if not pool:
+    for f in files:
+        cur[str(f)] = 0.0
+    pool = [f for f in files if cur.get(str(f), 0.0) + D <= infos[str(f)][0] + 0.01]
+f = rng.choice(pool) if mode == "random_file" else pool[0]
+start = cur.get(str(f), 0.0)
+cur[str(f)] = start + D
+return f, start, infos[str(f)][1], infos[str(f)][0]
 
 
 def pick_avatar(av_dir, state, rng, explicit=None, avatar_url=None, tmp_dir=None):
@@ -697,12 +697,12 @@ def render(req, out_dir=None, state_lock=None):
             for it, st in zip(items, states):
                 if st is None:
                     continue
-                if st == "m":
-                    p = st
-                    layer = scale_alpha(it["layer"], p)
-                    paste_clipped(content, layer, 0, it["y"] - off + (1 - p) * 26)
-                else:
-                    paste_clipped(content, typing_layer(st), 0, it["y"] - off)
+                if st[0] == "m":
+    p = st[1]
+    layer = scale_alpha(it["layer"], p)
+    paste_clipped(content, layer, 0, it["y"] - off + (1 - p) * 26)
+else:
+    paste_clipped(content, typing_layer(st[1]), 0, it["y"] - off)
             panel = Image.new("RGBA", (PW, PH), panel_bg)
             panel.alpha_composite(content, (0, HH))
             panel.alpha_composite(header, (0, 0))
@@ -759,5 +759,5 @@ DEFAULTS = {
 
 if __name__ == "__main__":
     import sys
-    req = json.load(open(sys.argv)) if len(sys.argv) > 1 else json.load(sys.stdin)
+    req = json.load(open(sys.argv[1])) if len(sys.argv) > 1 else json.load(sys.stdin)
     print(json.dumps(render(req), ensure_ascii=False, indent=2))
