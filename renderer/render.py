@@ -357,6 +357,18 @@ async def _gen_single_tts(text, voice, out_mp3):
     await comm.save(str(out_mp3))
 
 
+async def _gen_single_tts_with_retry(text, voice, out_mp3):
+    for attempt in range(3):
+        try:
+            comm = edge_tts.Communicate(text, voice, rate="+6%")
+            await comm.save(str(out_mp3))
+            if out_mp3.exists() and out_mp3.stat().st_size > 200:
+                return True
+        except Exception:
+            await asyncio.sleep(0.6 * (attempt + 1))
+    return False
+
+
 def synthesize_messages(msgs, channel, gender, tmp_dir):
     voices = VOICE_MAP.get(channel, VOICE_MAP["en"])
     them_gender = "female" if gender == "female" else "male"
@@ -369,13 +381,15 @@ def synthesize_messages(msgs, channel, gender, tmp_dir):
     results = []
     for idx, m in enumerate(msgs):
         spoken = clean_for_tts(m["text"])
+        if not spoken:
+            spoken = "Hmm."
         mp3_path = tmp_dir / f"tts_{idx}.mp3"
         wav_path = tmp_dir / f"tts_{idx}.wav"
         voice = voice_them if m["side"] == "them" else voice_me
         dur = 1.6
-        if spoken:
+        ok = loop.run_until_complete(_gen_single_tts_with_retry(spoken, voice, mp3_path))
+        if ok:
             try:
-                loop.run_until_complete(_gen_single_tts(spoken, voice, mp3_path))
                 subprocess.run(
                     ["ffmpeg", "-y", "-loglevel", "error", "-i", str(mp3_path), "-ar", "44100", "-ac", "1", str(wav_path)],
                     check=True,
@@ -387,6 +401,7 @@ def synthesize_messages(msgs, channel, gender, tmp_dir):
         else:
             wav_path = None
         results.append({"wav": wav_path, "dur": dur})
+        time.sleep(0.15)
     loop.close()
     return results
 
